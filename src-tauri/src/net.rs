@@ -1,7 +1,7 @@
 //! 网络层：与上游站点对话。
 //!
-//! 站点把全部 `/api/**` 调用收敛成 `POST /api/edge/request` 的信封，
-//! 我们只实现这一个入口，其余接口都是「填 path」。
+//! 固定线路 1 的游客浏览和播放使用站点的公开 API。
+//! 其他线路和账号请求沿用 `POST /api/edge/request` 信封。
 //!
 //! # 代理（用户反馈「浏览器能开、HGhub 打不开」的根因就在这里）
 //!
@@ -451,6 +451,21 @@ fn edge_operation(path: &str) -> &'static str {
     }
 }
 
+fn use_public_api(origin: &str, method: &str, path: &str, guest: bool) -> bool {
+    if origin != DEFAULT_BASE || !guest {
+        return false;
+    }
+    let operation = edge_operation(path);
+    match method {
+        "GET" => matches!(
+            operation,
+            "feed" | "category" | "rank" | "search" | "video" | "play" | "posts" | "post"
+        ),
+        "POST" => operation == "play" && path.ends_with("/playback"),
+        _ => false,
+    }
+}
+
 /// 仅无请求体、无凭据的逻辑 GET 可以迁移网关；信封本身仍使用 POST。
 fn edge_redirect_target(
     current: &url::Url,
@@ -464,7 +479,7 @@ fn edge_redirect_target(
     network_policy::redirect_target(current, location)
 }
 
-/// 业务请求：走边缘信封。
+/// 发送业务请求，并统一解析网页 API 与旧网关的业务响应。
 pub async fn edge(
     origin: &str,
     method: &str,
@@ -483,21 +498,29 @@ pub async fn edge(
     {
         return Err("镜像线路仅供游客浏览；登录/注册请切换到固定线路".into());
     }
-    let (encoded, ctype) = match &body {
-        Some(v) => (
-            B64.encode(serde_json::to_vec(v).map_err(|e| e.to_string())?),
-            "application/json",
-        ),
-        None => (String::new(), ""),
+    let public_api = use_public_api(&cur, method, path, token.is_none());
+    let envelope = if public_api {
+        None
+    } else {
+        let (encoded, ctype) = match &body {
+            Some(v) => (
+                B64.encode(serde_json::to_vec(v).map_err(|e| e.to_string())?),
+                "application/json",
+            ),
+            None => (String::new(), ""),
+        };
+        Some(json!({
+            "method": method,
+            "path": path,
+            "body": encoded,
+            "content_type": ctype,
+        }))
     };
-    let envelope = json!({
-        "method": method,
-        "path": path,
-        "body": encoded,
-        "content_type": ctype,
-    });
-
-    let url = format!("{cur}/api/edge/request");
+    let url = if public_api {
+        format!("{cur}{path}")
+    } else {
+        format!("{cur}/api/edge/request")
+    };
     let referer = format!("{cur}/");
     let token = token.map(|s| s.to_string());
 
@@ -518,6 +541,7 @@ pub async fn edge(
         attempt += 1;
         let attempt = attempt;
         let envelope = envelope.clone();
+        let body = body.clone();
         let token = token.clone();
         let url = url.clone();
         let referer = referer.clone();
@@ -535,11 +559,16 @@ pub async fn edge(
                 for hop in 0..=5 {
                     let (target, client) = client_for(next.as_str()).await?;
                     target_host = target.host_str().unwrap_or("").to_string();
-                    let mut req = client
-                        .post(target.clone())
+                    let request_builder = if let Some(envelope) = &envelope {
+                        client.post(target.clone()).json(envelope)
+                    } else if method == "POST" {
+                        client.post(target.clone()).json(&body)
+                    } else {
+                        client.get(target.clone())
+                    };
+                    let mut req = request_builder
                         .header("Accept", "application/json")
-                        .header("Referer", &referer)
-                        .json(&envelope);
+                        .header("Referer", &referer);
                     if let Some(t) = token.as_deref() {
                         if !t.is_empty() {
                             req = req.header("Authorization", format!("Bearer {t}"));
@@ -563,6 +592,9 @@ pub async fn edge(
                             .and_then(|h| h.to_str().ok())
                             .ok_or("重定向缺少有效 Location")?;
                         next = edge_redirect_target(&target, status.as_u16(), location, guest_get)?;
+                        if public_api && next.origin() != target.origin() {
+                            return Err("公开接口重定向到了其他站点".into());
+                        }
                         continue;
                     }
                     let text = resp.text().await.map_err(|e| err_text(&e))?;
@@ -657,6 +689,29 @@ pub async fn fetch_bytes(url: &str) -> Result<(Option<String>, Vec<u8>), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_api_serves_guest_browsing_and_playback_only_on_the_default_site() {
+        for (method, path) in [
+            ("GET", "/api/videos?page=1&size=10"),
+            ("GET", "/api/search?q=example"),
+            ("GET", "/api/videos/42"),
+            ("GET", "/api/videos/42/play?ep=1"),
+            ("POST", "/api/videos/42/episodes/1/playback"),
+        ] {
+            assert!(use_public_api(DEFAULT_BASE, method, path, true));
+            assert!(!use_public_api(DEFAULT_BASE, method, path, false));
+            assert!(!use_public_api("https://huangguoai.ai", method, path, true));
+        }
+        for (method, path) in [
+            ("GET", "/api/account/me"),
+            ("POST", "/api/account/loginByPassword"),
+            ("POST", "/api/videos/42/collect"),
+            ("DELETE", "/api/posts/42/like"),
+        ] {
+            assert!(!use_public_api(DEFAULT_BASE, method, path, true));
+        }
+    }
 
     #[tokio::test]
     async fn terminal_errors_do_not_retry_but_transient_failures_can_recover() {
